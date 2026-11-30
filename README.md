@@ -94,3 +94,6 @@ mvn test            # 28 тестов: unit, хранилище, JSON, инте�
 mvn spotless:check  # проверка форматирования
 mvn spotless:apply  # автоисправление форматирования
 ```
+
+## CI
+GitHub Actions (`.github/workflows/ci.yml`): spotless, сборка и тесты на Java 11. Стиль задаёт `.editorconfig`.

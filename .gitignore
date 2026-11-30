@@ -2,4 +2,3 @@ target/
 data/
 .vscode/
 *.class
-.editorconfig
