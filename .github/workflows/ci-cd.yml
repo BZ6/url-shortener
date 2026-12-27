@@ -1,0 +1,31 @@
+name: URL Shortener CI/CD
+
+on:
+  push:
+    branches: [dev-tech-pipe]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+          cache: maven
+          cache-dependency-path: pom.xml
+      - name: Check formatting, test and package
+        run: mvn -B -ntp spotless:check verify
+      - name: Upload client, server and libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: url-shortener
+          path: |
+            target/*-client.jar
+            target/*-server.jar
+            target/lib/*.jar
+          if-no-files-found: error
