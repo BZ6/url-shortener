@@ -81,6 +81,13 @@ jobs:
           cache-dependency-path: pom.xml
       - name: Check formatting, test and package
         run: mvn -B -ntp spotless:check verify
+      - name: Save unit and integration test reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: junit-reports
+          path: target/surefire-reports/TEST-*.xml
+          if-no-files-found: error
       - name: Upload client, server and libraries
         uses: actions/upload-artifact@v6
         with:
@@ -111,6 +118,18 @@ jobs:
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --tag "$image:sha-$GITHUB_SHA" --tag "$image:latest" .
           done
+      - name: Run Docker E2E tests
+        run: |
+          docker buildx build --target e2e-reports --build-arg E2E_RUN="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --output type=local,dest=target/e2e .
+          test "$(cat target/e2e/exit-code)" = 0
+      - name: Save E2E test report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: e2e-reports
+          path: target/e2e/TEST-*.LinkListE2E.xml
+          if-no-files-found: error
       - name: Sign in to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
