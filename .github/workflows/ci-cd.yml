@@ -11,7 +11,65 @@ env:
   IMAGE_PREFIX: ghcr.io/bz6/url-shortener
 
 jobs:
+  sast:
+    name: Security / Semgrep
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
+    steps:
+      - uses: actions/checkout@v5
+      - name: Scan Java sources and block HIGH or CRITICAL
+        run: |
+          semgrep scan --config p/java --metrics=off --disable-version-check --strict --json src/main/java > semgrep.json
+          jq -r '.results[] | [.extra.severity, .check_id, .path, .start.line] | @tsv' semgrep.json
+          jq -e '(.paths.scanned | length > 0) and all(.results[];
+            .extra.severity != "HIGH" and .extra.severity != "CRITICAL" and .extra.severity != "ERROR")' semgrep.json
+
+  sca:
+    name: Security / Trivy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Scan Maven dependencies
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        env:
+          TRIVY_INCLUDE_DEV_DEPS: 'true'
+        with:
+          version: v0.77.0
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          format: json
+          output: trivy.json
+      - name: Confirm Maven dependencies were scanned
+        run: jq -e 'any(.Results[]?; .Type == "pom")' trivy.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: dependency-scan
+          path: trivy.json
+          if-no-files-found: error
+
+  secrets-scan:
+    name: Security / Gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan pushed commits
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: '8.30.1'
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
+          GITLEAKS_ENABLE_SUMMARY: 'true'
+
   build:
+    needs: [sast, sca, secrets-scan]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
