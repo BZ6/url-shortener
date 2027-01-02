@@ -1,217 +1,95 @@
-# URL Shortener · сборка и публикация Docker-образов
+# URL Shortener · от проверки кода до деплоя на VPS
 
-**Домашнее задание № 2.** Для Java-приложения URL Shortener настроена автоматическая сборка двух образов и их публикация в GitHub Container Registry (GHCR). [Запуск GitHub Actions для коммита `a735400`](https://github.com/BZ6/url-shortener/actions/runs/52130620170) завершился успешно. Оба образа скачаны из GHCR и проверены совместно в Docker Desktop.
+## 1. Проект и результаты проверок
 
-[Репозиторий проекта](https://github.com/BZ6/url-shortener/tree/dev-tech-pipe) · [Инструкция по запуску](#run)
+[URL Shortener](https://github.com/BZ6/url-shortener/tree/dev-tech-pipe) — сервис на Java 11 с HTTP-сервером и консольным клиентом. Пользователь создаёт короткую ссылку, задаёт лимит переходов и получает список своих ссылок. Сервер хранит данные в памяти и сохраняет их в JSON при штатной остановке.
 
-## 1. Проект и выбор реестра
+[Workflow ci-cd.yml](https://github.com/BZ6/url-shortener/blob/24764639bcdf9376024c81e27b51676847836590/.github/workflows/ci-cd.yml) запускается при каждом `push` в ветку `dev-tech-pipe`. Три независимые проверки безопасности выполняются параллельно. Если хотя бы одна из них завершается ошибкой, сборка и последующие этапы пропускаются.
 
-URL Shortener состоит из HTTP-сервера и консольного клиента на Java 11. Пользователь создаёт короткую ссылку и задаёт лимит переходов. Сервер хранит ссылки, проверяет срок их действия и учитывает переходы. Компоненты упакованы отдельно, поэтому к одному серверу можно подключать несколько клиентов.
-
-GHCR выбран за интеграцию с GitHub Actions. Код, история сборок и опубликованные версии доступны на GitHub. Оба пакета публичны, поэтому для скачивания не требуется вход в реестр.
-
-| Компонент | Пакет в GHCR | Команда запуска внутри контейнера |
+| Задача и журнал | Что проверяется | Результат |
 | --- | --- | --- |
-| HTTP-сервер | [url-shortener-server](https://github.com/users/BZ6/packages/container/package/url-shortener-server) | `java -jar server.jar` |
-| Консольный клиент | [url-shortener-client](https://github.com/users/BZ6/packages/container/package/url-shortener-client) | `java -jar client.jar` |
+| [Semgrep](https://github.com/BZ6/url-shortener/actions/runs/53305824044/job/165081702487) | SAST исходников Java по правилам `p/java`. Блокирующие уровни — HIGH, CRITICAL и ERROR. | Пройдена |
+| [Trivy](https://github.com/BZ6/url-shortener/actions/runs/53305824044/job/165081702774) | SCA прямых и транзитивных зависимостей Maven. HIGH и CRITICAL блокируют сборку. | Пройдена |
+| [Gitleaks](https://github.com/BZ6/url-shortener/actions/runs/53305824044/job/165081702728) | Поиск секретов в отправленных изменениях. Любая находка блокирует сборку. | Пройдена |
+| [build](https://github.com/BZ6/url-shortener/actions/runs/53305824044/job/165081836276) | Spotless, компиляция, модульные и интеграционные тесты, упаковка JAR. | Пройдена |
+| [docker](https://github.com/BZ6/url-shortener/actions/runs/53305824044/job/165081965680) | Сборка клиента и сервера, E2E через HTTP, публикация в GHCR. | Пройдена |
+| [deploy](https://github.com/BZ6/url-shortener/actions/runs/53305824044/job/165082281689) | Деплой сервера через Ansible по SSH и проверка API на VPS. | Пройдена |
 
-## 2. Многоэтапная сборка
+### Тестирование и отчёты
 
-В [Dockerfile](https://github.com/BZ6/url-shortener/blob/a73540044417a75aa6f2cc2f4b7602761cb019f8/Dockerfile) определены четыре этапа. Параметр `--target` выбирает один из двух финальных образов.
+В задаче `build` шаги `actions/checkout` и `actions/setup-java` получают код и настраивают Temurin 11 с кэшем Maven. Набор из 28 тестов охватывает логику ссылок, JSON, файловое хранилище и взаимодействие клиента с HTTP-сервером.
 
-| Этап | Назначение |
-| --- | --- |
-| `build` | Maven 3.9 и JDK 11 компилируют проект, запускают тесты и собирают два JAR-файла. BuildKit кэширует зависимости Maven. |
-| `runtime` | Общая основа на Eclipse Temurin JRE 11 получает библиотеки из `target/lib/`. Исходники, Maven и компилятор остаются на этапе сборки. |
-| `client` | Копирует клиентский JAR и запускает консольное приложение. Адрес сервера передаётся аргументом. |
-| `server` | Копирует серверный JAR и подготавливает каталог `/app/data` для тома с данными. |
+Отдельный [LinkListE2E](https://github.com/BZ6/url-shortener/blob/24764639bcdf9376024c81e27b51676847836590/src/test/java/shortener/LinkListE2E.java) создаёт две ссылки одного владельца и одну другого. Через `POST /list` тест получает ссылки первого владельца и сверяет точный набор кодов и адресов. Ошибка теста блокирует публикацию образов.
 
-Оба приложения запускаются от непривилегированного пользователя с UID 10001. При штатном завершении сервер записывает ссылки в `/app/data/links.json`. Именованный том позволяет подключить эти данные при пересоздании контейнера.
+В [артефактах запуска](https://github.com/BZ6/url-shortener/actions/runs/53305824044) доступны `dependency-scan`, `junit-reports`, `e2e-reports` и `url-shortener`. Шаги сохранения XML-отчётов выполняются и при ошибке тестов.
 
-### Локальная сборка из корня проекта
+## 2. Сборка и публикация образов
 
-```powershell
-docker build --target server -t url-shortener-server:local .
-docker build --target client -t url-shortener-client:local .
+[Dockerfile](https://github.com/BZ6/url-shortener/blob/24764639bcdf9376024c81e27b51676847836590/Dockerfile) использует многоэтапную сборку. Maven и JDK 11 собирают проект. В финальные образы попадают JRE 11, библиотека Gson и JAR нужного компонента. Сервер запускается командой `java -jar server.jar`, клиент — `java -jar client.jar`.
+
+Этап `e2e` запускает сервер с JRE и файлами из `server-runtime` внутри BuildKit. Этап `e2e-reports` экспортирует XML и код завершения. Так отчёт можно получить даже при падении теста. Запуск финального контейнера дополнительно проверяется на VPS.
+
+GHCR выбран за интеграцию с GitHub и возможность скачивать публичные образы без авторизации. Docker CLI присваивает каждому образу теги `latest` и `sha-<полный SHA>`. После E2E отдельный шаг публикует оба тега. Для деплоя используется SHA, чтобы последующее обновление `latest` не изменило выбранную версию.
+
+- [Сервер](https://github.com/users/BZ6/packages/container/package/url-shortener-server) — `ghcr.io/bz6/url-shortener-server`
+- [Клиент](https://github.com/users/BZ6/packages/container/package/url-shortener-client) — `ghcr.io/bz6/url-shortener-client`
+- Проверенный тег — `sha-24764639bcdf9376024c81e27b51676847836590`
+
+### Как запустить проверенную версию локально
+
+Команды для Bash на машине с Docker и свободным портом 8080. Используется отдельная сеть и тестовый том. В клиенте выполните `create https://example.com 5`, затем `list` и `exit`.
+
+```bash
+tag=sha-24764639bcdf9376024c81e27b51676847836590
+repo=ghcr.io/bz6/url-shortener
+docker pull "$repo-server:$tag"
+docker pull "$repo-client:$tag"
+docker network create hw3-demo
+docker run -d --name hw3-server --network hw3-demo \
+  -p 127.0.0.1:8080:8080 -v hw3-data:/app/data "$repo-server:$tag"
+docker run --rm -it --network hw3-demo "$repo-client:$tag" http://hw3-server:8080
 ```
 
-При локальной проверке сервер создал ссылку через `POST /create`. После пересоздания контейнера с тем же томом запрос `POST /open` вернул исходный URL. Клиент вывел справку по команде `help`.
+### Условия деплоя
 
-## 3. Автоматизация в GitHub Actions
+После успешной публикации задача `deploy` выполняется при `DEPLOY_ENABLED=true`. Группа `shortener-vps` исключает одновременное обновление сервера двумя задачами. На VPS нужны Docker Engine, Python 3 и SSH-пользователь с правами для `become`. GitHub Actions передаёт адрес, пользователя, ключ и проверенный ключ хоста через Secrets. Учётные данные GHCR также хранятся в Secrets.
 
-[Workflow ci-cd.yml](https://github.com/BZ6/url-shortener/blob/a73540044417a75aa6f2cc2f4b7602761cb019f8/.github/workflows/ci-cd.yml) запускается при каждом `push` в ветку `dev-tech-pipe`. Обе задачи выполняются на `ubuntu-latest`. Зависимость `needs: build` разрешает публикацию только после успешной проверки Java-проекта.
+## 3. Развёртывание и проверка на VPS
 
-| Задача | Действия | Результат |
-| --- | --- | --- |
-| [build](https://github.com/BZ6/url-shortener/actions/runs/52130620170/job/161197538998) | `actions/checkout@v5` получает код. `actions/setup-java@v5` устанавливает Temurin 11 и включает кэш Maven. Spotless проверяет форматирование, Maven запускает тесты и собирает проект. `actions/upload-artifact@v6` сохраняет JAR-файлы и библиотеки. | Success |
-| [docker](https://github.com/BZ6/url-shortener/actions/runs/52130620170/job/161197472329) | `actions/checkout@v5` получает тот же коммит. Docker CLI собирает цели `server` и `client` из исходников, присваивает теги, выполняет вход в GHCR и публикует образы. | Success |
+Action `dawidd6/action-ansible-playbook` запускает [deploy.yml](https://github.com/BZ6/url-shortener/blob/24764639bcdf9376024c81e27b51676847836590/ansible/deploy.yml) с [inventory.yml](https://github.com/BZ6/url-shortener/blob/24764639bcdf9376024c81e27b51676847836590/ansible/inventory.yml). Ansible скачивает серверный образ перед остановкой старой версии. Том `shortener-data` подключён к `/app/data`. API слушает порт 8080 на локальном интерфейсе VPS.
 
-### Тегирование и публикация
+![Контейнер shortener-server со статусом Up и тегом коммита](screenshots/Снимок%20экрана%202027-01-02%20165546.png)
 
-Каждая команда `docker build` присваивает образу два тега. Тег `latest` удобен для запуска актуальной версии. Тег `sha-<полный SHA коммита>` связывает образ с исходным кодом и позволяет скачать согласованную пару сервера и клиента. Для проверенной сборки это `sha-a73540044417a75aa6f2cc2f4b7602761cb019f8`.
+*Рисунок 1. На VPS запущен образ с SHA проверенного коммита.*
 
-Публикация выделена в отдельный шаг. Сначала `docker push` отправляет оба образа с тегом коммита, затем обновляет оба тега `latest`. Четыре вызова публикуют четыре ссылки на два собранных образа. Повторная сборка для второго тега не требуется.
+![Журнал сервера с ответом 200 на запрос списка ссылок](screenshots/Снимок%20экрана%202027-01-02%20165604.png)
 
-**Авторизация и возникшая сложность.** При первых попытках GHCR возвращал `denied` после загрузки слоёв. В итоговой конфигурации токен хранится в секрете репозитория `GHCR_TOKEN` и передаётся в `docker login` через стандартный ввод. После повторного запуска публикация обоих образов завершилась успешно. Точную причину первоначального отказа установить не удалось.
+*Рисунок 2. Сервер запущен на порту 8080. Запрос списка ссылок выполнен успешно.*
 
-<a id="run"></a>
+[Контрольная проверка](https://github.com/BZ6/url-shortener/blob/24764639bcdf9376024c81e27b51676847836590/ansible/check-api.yml) требует HTTP 200 и массив `links` в JSON. Дополнительно на VPS выполнен запрос создания ссылки. Ниже приведены команда и фрагмент фактического ответа без идентификатора владельца.
 
-## 4. Скачивание и проверка опубликованных образов
-
-Команды рассчитаны на PowerShell и Docker Desktop в режиме Linux-контейнеров. Для запуска нужны свободный порт 8080 и свободные имена контейнеров. Устанавливать Java и Maven на компьютер не требуется.
-
-### 4.1. Скачать оба образа
-
-```powershell
-docker pull ghcr.io/bz6/url-shortener-server:latest
-docker pull ghcr.io/bz6/url-shortener-client:latest
-docker images --filter "reference=ghcr.io/bz6/*"
+```bash
+curl -fsS http://127.0.0.1:8080/create -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com","limit":5}'
 ```
 
-Чтобы повторить проверку именно для коммита `a735400`, замените `latest` в командах скачивания и запуска на полный тег из раздела 3.
-
-![Docker загрузил сервер и клиент из GHCR и показал оба образа в локальном списке](screenshots/01-docker-pull.png)
-
-*Рисунок 1. Оба образа скачаны из GHCR. Docker показывает размер 427 МБ для каждого.*
-
-### 4.2. Запустить сервер
-
-Общая сеть позволяет клиенту найти сервер по имени контейнера. Сеть создаётся один раз. Docker автоматически создаст том `shortener-data`, если он отсутствует.
-
-```powershell
-docker network create shortener-network
-docker run -d --name shortener-server `
-  --network shortener-network `
-  -p 8080:8080 -v shortener-data:/app/data `
-  ghcr.io/bz6/url-shortener-server:latest
-
-docker ps --filter "name=shortener-server"
-docker logs shortener-server
+```json
+{"code":"JvOWJx","url":"https://example.com","clicks":0,"maxClicks":5}
 ```
 
-![Контейнер shortener-server в состоянии Up и журнал запуска HTTP-сервера](screenshots/02-server-start.png)
+## 4. Идемпотентность и откат
 
-*Рисунок 2. Сервер запущен из опубликованного образа. В журнале видна запись «Server started on port 8080».*
+Для проверки повторно запущена только задача деплоя с тем же SHA. В обоих случаях API вернул HTTP 200. При повторной проверке Ansible сохранил действующий контейнер.
 
-### 4.3. Проверить взаимодействие клиента и сервера
+| Запуск Ansible | ok | changed | unreachable | failed | rescued |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Первичный деплой](https://github.com/BZ6/url-shortener/actions/runs/53305824044/job/165082281689) | 15 | 3 | 0 | 0 | 0 |
+| [Повторный деплой](https://github.com/BZ6/url-shortener/actions/runs/53305824044/job/165085975787) | 10 | **0** | 0 | 0 | 0 |
 
-```powershell
-docker run --rm -it --name shortener-client `
-  --network shortener-network `
-  ghcr.io/bz6/url-shortener-client:latest `
-  http://shortener-server:8080
-```
+![Успешная повторная проверка API и итог Ansible с changed=0](screenshots/Снимок%20экрана%202027-01-02%20170205.png)
 
-В консоли клиента выполните команды по очереди.
+*Рисунок 3. Повторный запуск deploy. Ansible пропустил замену контейнера и проверил API.*
 
-```text
-help
-create https://example.com 5
-list
-whoami
-```
+### Восстановление при ошибке
 
-![Клиент показывает справку, создаёт ссылку и получает её в списке пользователя](screenshots/03-client-test.png)
-
-*Рисунок 3. После создания ссылки команда list вернула исходный адрес https://example.com и счётчик 0/5. Клиент успешно записал и прочитал данные через HTTP API сервера.*
-
-Для выхода из клиента введите `exit`. Затем выполните в PowerShell `docker stop shortener-server`, чтобы сервер сохранил данные. Повторно запустить этот контейнер можно командой `docker start shortener-server`.
-
-## 5. Код конфигурации проверенной сборки
-
-### Dockerfile
-
-```dockerfile
-FROM maven:3.9-eclipse-temurin-11 AS build
-WORKDIR /build
-COPY pom.xml .
-COPY src/ src/
-RUN --mount=type=cache,target=/root/.m2 mvn -B -ntp verify
-
-FROM eclipse-temurin:11-jre AS runtime
-WORKDIR /app
-COPY --from=build /build/target/lib/ lib/
-
-FROM runtime AS client
-COPY --from=build /build/target/*-client.jar client.jar
-USER 10001:10001
-ENTRYPOINT ["java", "-jar", "client.jar"]
-
-FROM runtime AS server
-COPY --from=build /build/target/*-server.jar server.jar
-RUN mkdir /app/data && chown 10001:10001 /app/data
-USER 10001:10001
-VOLUME ["/app/data"]
-ENTRYPOINT ["java", "-jar", "server.jar"]
-```
-
-### .github/workflows/ci-cd.yml
-
-```yaml
-name: URL Shortener CI/CD
-
-on:
-  push:
-    branches: [dev-tech-pipe]
-
-permissions:
-  contents: read
-
-env:
-  IMAGE_PREFIX: ghcr.io/bz6/url-shortener
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '11'
-          cache: maven
-          cache-dependency-path: pom.xml
-      - name: Check formatting, test and package
-        run: mvn -B -ntp spotless:check verify
-      - name: Upload client, server and libraries
-        uses: actions/upload-artifact@v6
-        with:
-          name: url-shortener
-          path: |
-            target/*-client.jar
-            target/*-server.jar
-            target/lib/*.jar
-          if-no-files-found: error
-
-  docker:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    concurrency:
-      group: ghcr-${{ github.ref }}
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v5
-      - name: Build server and client images
-        run: |
-          for target in server client; do
-            image="$IMAGE_PREFIX-$target"
-            docker build --target "$target" \
-              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-              --tag "$image:sha-$GITHUB_SHA" --tag "$image:latest" .
-          done
-      - name: Sign in to GHCR
-        env:
-          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
-        run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Publish both tags to GHCR
-        run: |
-          for tag in "sha-$GITHUB_SHA" latest; do
-            for target in server client; do
-              docker push "$IMAGE_PREFIX-$target:$tag"
-            done
-          done
-```
+При обновлении Playbook сохраняет старый контейнер и копию `links.json`. При ошибке запуска или проверки API он восстанавливает данные и предыдущий контейнер, проверяет API и сообщает об ошибке деплоя. Откат проверен локально с имитацией Docker и HTTP API. На VPS аварийный сценарий не воспроизводился.
