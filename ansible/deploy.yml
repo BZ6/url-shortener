@@ -1,0 +1,176 @@
+---
+- name: Deploy URL Shortener
+  hosts: shortener
+  gather_facts: false
+  become: true
+  vars:
+    revision: "{{ lookup('ansible.builtin.env', 'GITHUB_SHA') }}"
+    image: "ghcr.io/bz6/url-shortener-server:sha-{{ revision }}"
+    service: shortener-server
+    volume: shortener-data
+    app_port: 8080
+  tasks:
+    - name: Require a full commit SHA
+      ansible.builtin.assert:
+        that: revision is match('^[a-f0-9]{40}$')
+
+    - name: Find the existing container
+      ansible.builtin.command: docker ps -aq --filter name=^/{{ service }}$
+      register: current
+      changed_when: false
+
+    - name: Read current image and ownership
+      ansible.builtin.command: docker inspect {{ current.stdout }}
+      when: current.stdout != ''
+      register: details
+      changed_when: false
+      no_log: true
+
+    - name: Record previous state
+      ansible.builtin.set_fact:
+        previous: "{{ (details.stdout | from_json | first) if current.stdout else {} }}"
+      no_log: true
+
+    - name: Protect containers created outside this playbook
+      ansible.builtin.assert:
+        that: previous.Config.Labels.get('managed-by', '') == 'shortener-ansible'
+        fail_msg: Existing container is unmanaged. Resolve the name conflict before deployment.
+      when: previous | length > 0
+
+    - name: Decide whether to replace the container
+      ansible.builtin.set_fact:
+        replace_container: "{{ not previous or previous.Config.Image != image }}"
+
+    - name: Pull the release before stopping the old version
+      ansible.builtin.command: docker pull {{ image }}
+      when: replace_container
+
+    - name: Restart a stopped container of the requested version
+      ansible.builtin.command: docker start {{ service }}
+      when: not replace_container and not previous.State.Running
+
+    - name: Deploy and check the API
+      block:
+        - name: Stop the previous version so it saves links
+          ansible.builtin.command: docker stop {{ service }}
+          when: replace_container and (previous | length > 0) and previous.State.Running
+
+        - name: Keep the old container until the new version is ready
+          ansible.builtin.command: docker rename {{ service }} {{ service }}-previous
+          register: rename_old
+          when: replace_container and (previous | length > 0)
+
+        - name: Create the server with persistent storage
+          ansible.builtin.command: >-
+            docker create --pull=never --name {{ service }}
+            --label managed-by=shortener-ansible --restart unless-stopped
+            -p 127.0.0.1:{{ app_port }}:8080 -v {{ volume }}:/app/data {{ image }}
+          register: candidate
+          when: replace_container
+
+        - name: Locate the local Docker volume before the new server starts
+          ansible.builtin.command: docker volume inspect {{ volume }}
+          register: volume_info
+          changed_when: false
+          when: replace_container
+
+        - name: Resolve link storage on the VPS
+          ansible.builtin.set_fact:
+            links_file: "{{ (volume_info.stdout | from_json | first).Mountpoint }}/links.json"
+          when: replace_container
+
+        - name: Inspect the saved links without following symlinks
+          ansible.builtin.stat:
+            path: "{{ links_file }}"
+          register: links_before
+          when: replace_container
+
+        - name: Require a regular file or empty storage
+          ansible.builtin.assert:
+            that: not links_before.stat.exists or links_before.stat.isreg
+          when: replace_container
+
+        - name: Snapshot existing links outside the container volume
+          when: replace_container and links_before.stat.exists
+          block:
+            - name: Allocate a private backup directory on the VPS
+              ansible.builtin.tempfile:
+                state: directory
+                prefix: shortener-backup-
+              register: backup_dir
+
+            - name: Save links before starting the new release
+              ansible.builtin.copy:
+                remote_src: true
+                src: "{{ links_file }}"
+                dest: "{{ backup_dir.path }}/links.json"
+                mode: preserve
+
+        - name: Start the new release
+          ansible.builtin.command: docker start {{ candidate.stdout }}
+          register: start_release
+          when: replace_container
+
+        - name: Check deployed server
+          ansible.builtin.include_tasks: check-api.yml
+
+        - name: Mark deployment as complete
+          ansible.builtin.set_fact:
+            release_checked: true
+
+      rescue:
+        - name: Remove only the failed release
+          ansible.builtin.command: docker rm -f {{ candidate.stdout }}
+          when: candidate is defined and candidate is succeeded and candidate is changed
+
+        - name: Restore links before restarting the old server
+          when: start_release is defined and start_release is not skipped
+          block:
+            - name: Restore the original file and permissions
+              ansible.builtin.copy:
+                remote_src: true
+                src: "{{ backup_dir.path }}/links.json"
+                dest: "{{ links_file }}"
+                owner: "{{ links_before.stat.uid }}"
+                group: "{{ links_before.stat.gid }}"
+                mode: "{{ links_before.stat.mode }}"
+                follow: false
+                force: true
+              when: links_before.stat.exists
+
+            - name: Undo file creation if the volume originally had no links
+              ansible.builtin.command: rm -f -- "{{ links_file }}"
+              when: not links_before.stat.exists
+
+        - name: Restore the previous container name
+          ansible.builtin.command: docker rename {{ service }}-previous {{ service }}
+          when: rename_old is defined and rename_old is succeeded and rename_old is changed
+
+        - name: Restart the previous release
+          ansible.builtin.command: docker start {{ service }}
+          when: replace_container and (previous | length > 0)
+
+        - name: Verify the restored release
+          ansible.builtin.include_tasks: check-api.yml
+          when: replace_container and (previous | length > 0)
+
+        - name: Mark recovery as complete
+          ansible.builtin.set_fact:
+            release_checked: true
+
+        - name: Report unsuccessful deployment even after rollback
+          ansible.builtin.fail:
+            msg: Deployment failed. See the failed task and recovery steps above.
+
+      always:
+        - name: Delete the snapshot only after successful deployment or recovery
+          ansible.builtin.file:
+            path: "{{ backup_dir.path }}"
+            state: absent
+          when:
+            - backup_dir.path is defined
+            - release_checked | default(false)
+
+    - name: Remove the old container after a successful check
+      ansible.builtin.command: docker rm {{ service }}-previous
+      when: rename_old is defined and rename_old is succeeded and rename_old is changed

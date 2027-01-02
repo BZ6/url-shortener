@@ -1,0 +1,19 @@
+---
+- name: Verify that POST /list returns a JSON array
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ app_port }}/list"
+    method: POST
+    body_format: json
+    body:
+      user: "00000000-0000-4000-8000-000000000001"
+    use_proxy: false
+    timeout: 3
+  register: api
+  until: api.status == 200 and (api.json.links | default(none) | type_debug) == 'list'
+  retries: 10
+  delay: 2
+  no_log: true
+
+- name: Confirm API response
+  ansible.builtin.debug:
+    msg: "POST /list returned HTTP 200 with a links array"
